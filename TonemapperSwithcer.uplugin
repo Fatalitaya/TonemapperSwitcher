@@ -3,7 +3,7 @@
   "Version": 1,
   "VersionName": "0.1.0",
   "FriendlyName": "TonemapperSwithcer",
-  "Description": "Pure plugin desktop SDR AgX tonemapper for Unreal Engine 5.8.4.",
+  "Description": "Pure plugin desktop SDR AgX tonemapper for Unreal Engine 5.9.0.",
   "Category": "Rendering",
   "EnabledByDefault": true,
   "CanContainContent": false,

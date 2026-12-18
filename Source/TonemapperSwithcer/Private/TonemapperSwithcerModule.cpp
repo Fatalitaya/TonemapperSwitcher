@@ -7,6 +7,7 @@
 #include "SceneRendering.h"
 #include "PostProcess/PostProcessMaterialInputs.h"
 #include "TonemapperSwithcerPass.h"
+#include "TonemapperSwithcerPlatform.h"
 #include "RenderGraphUtils.h"
 #include "HAL/IConsoleManager.h"
 
@@ -66,8 +67,7 @@ public:
 		const auto& Flags = View.Family->EngineShowFlags;
 		const auto Device = GetTonemapperOutputDeviceParameters(*View.Family);
 		// Unsupported outputs retain the engine's complete native pipeline.
-		if (View.GetFeatureLevel() < ERHIFeatureLevel::SM5 || IsMobilePlatform(View.GetShaderPlatform())
-			|| !RHIVolumeTextureRenderingSupportGuaranteed(View.GetShaderPlatform())
+		if (View.GetFeatureLevel() < ERHIFeatureLevel::SM5 || !SupportsTonemapperSwithcer(View.GetShaderPlatform())
 			|| Device.OutputDevice > static_cast<uint32>(EDisplayOutputFormat::SDR_ExplicitGammaMapping)
 			|| !Flags.Tonemapper || !Flags.PostProcessing || !Flags.Lighting || View.Family->UseDebugViewPS()
 			|| Flags.VisualizeBuffer || Flags.RayTracingDebug || Flags.VisualizeHDR

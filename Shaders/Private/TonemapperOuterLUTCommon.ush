@@ -3,7 +3,7 @@
 #pragma once
 
 /*
- * UE5.8 compatibility layer for TonemapperFramework providers.
+ * UE5.9 compatibility layer for TonemapperFramework providers.
  * Source semantic: Engine/Private/PostProcessCombineLUTs.usf
  * This file intentionally reproduces only the minimal SDR Outer LUT math shared
  * by providers. It is not a copy of the stock shader.

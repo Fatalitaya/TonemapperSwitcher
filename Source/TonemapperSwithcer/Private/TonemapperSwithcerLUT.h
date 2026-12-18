@@ -4,6 +4,7 @@
 
 #include "DataDrivenShaderPlatformInfo.h"
 #include "GlobalShader.h"
+#include "TonemapperSwithcerPlatform.h"
 inline constexpr uint32 GMaxTonemappingLUTBlendCount = 5;
 #include "RenderGraphUtils.h"
 #include "SceneManagement.h"
@@ -78,8 +79,7 @@ public:
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5)
-			&& RHIVolumeTextureRenderingSupportGuaranteed(Parameters.Platform);
+		return SupportsTonemapperSwithcer(Parameters.Platform);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)

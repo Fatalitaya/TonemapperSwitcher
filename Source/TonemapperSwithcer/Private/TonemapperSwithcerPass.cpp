@@ -5,6 +5,7 @@
 =============================================================================*/
 
 #include "TonemapperSwithcerPass.h"
+#include "TonemapperSwithcerPlatform.h"
 #include "SceneRendering.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "EngineGlobals.h"
@@ -34,7 +35,7 @@ static FScreenTransform TSChangeTextureUVCoordinateFromTo(const FScreenPassTextu
 
 static bool TSSupportsFilmGrain(EShaderPlatform Platform)
 {
-	return IsFeatureLevelSupported(Platform, ERHIFeatureLevel::SM5);
+	return SupportsTonemapperSwithcer(Platform);
 }
 
 namespace
@@ -185,7 +186,7 @@ bool ShouldCompileDesktopPermutation(const FGlobalShaderPermutationParameters& P
 {
 	auto CommonPermutationVector = PermutationVector.Get<FCommonDomain>();
 
-	if (!IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5) || IsMobilePlatform(Parameters.Platform)
+	if (!SupportsTonemapperSwithcer(Parameters.Platform)
 		|| CommonPermutationVector.Get<FTonemapperLocalExposureDim>() != 0
 		|| CommonPermutationVector.Get<FTonemapperMsaaDim>()
 		|| PermutationVector.Get<FTonemapperOutputLuminance>()
@@ -350,7 +351,7 @@ public:
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return true;
+		return SupportsTonemapperSwithcer(Parameters.Platform);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)

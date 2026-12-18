@@ -35,4 +35,4 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-Native pass code and shaders are adapted from Unreal Engine 5.8.3. Epic Games copyright and Unreal Engine license terms continue to apply to those portions; the root MIT license does not relicense Epic code.
+Native pass code and shaders are adapted from Unreal Engine 5.8.3. TonemapperSwithcer.usf is synced to Unreal Engine 5.9.0. Epic Games copyright and Unreal Engine license terms continue to apply to those portions; the root MIT license does not relicense Epic code.

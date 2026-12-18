@@ -1,4 +1,5 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 /*=============================================================================
 	PostProcessTonemap.usf: PostProcessing tone mapping
@@ -569,7 +570,7 @@ float4 TonemapCommonPS(
 
 		// Compute uniform grain on [-1;1]
 		half UniformGrainNP = UniformGrainOP * 2.0 - 1.0;
-		half UniformGrainNPSign = clamp(UniformGrainNP * POSITIVE_INFINITY, half(-1.0), half(1.0));
+		half UniformGrainNPSign = UniformGrainNP >= half(0.) ? half(1.) : half(-1.);
 
 		// Compute triangular grain on [-1;1]
 		// half TriangularGrainOP = UniformGrainNPSign * (1.0 - sqrt(1.0 - abs(UniformGrainNP)));
@@ -707,13 +708,11 @@ void MobileCustomResolve_MainPS(
 {
 	StereoSetupPS(StereoInput);
 
-	const float OneOverPreExposure = ResolvedView.OneOverPreExposure;
-
 	half4 SceneColor = FetchAndResolveSceneColor(UV, GetEyeIndex(StereoInput));
 	SceneColor.a = 1.0;
 
-	half3 LinearColor = SceneColor.rgb * OneOverPreExposure;
-	LinearColor *= ColorScale0.rgb; // SceneColorTint
+	// The scene color is already exposed, because View.PreExposure is the final exposure when using the tonemap subpass.
+	half3 LinearColor = SceneColor.rgb * ColorScale0.rgb; // SceneColorTint
 	half3 DeviceColor = ColorLookupTable(LinearColor);
 
 	OutColor.rgb = DeviceColor;
