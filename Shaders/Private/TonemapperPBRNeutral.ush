@@ -1,0 +1,19 @@
+#pragma once
+
+// Khronos PBR Neutral, CC BY 4.0. See NOTICE.md for attribution.
+// Scene-linear Rec.709, nonnegative. Return display-linear Rec.709.
+float3 ApplyPBRNeutral(float3 rgb)
+{
+	float floorValue = min(rgb.r, min(rgb.g, rgb.b));
+	rgb -= floorValue < 0.08 ? floorValue * (1.0 - 6.25 * floorValue) : 0.04;
+
+	float peak = max(rgb.r, max(rgb.g, rgb.b));
+	if (peak <= 0.76)
+	{
+		return rgb;
+	}
+
+	float mapped = 1.0 - (0.24 * 0.24) / (peak - 0.52);
+	float chroma = rcp(1.0 + 0.15 * (peak - mapped));
+	return mapped * lerp(float3(1.0, 1.0, 1.0), rgb / peak, chroma);
+}

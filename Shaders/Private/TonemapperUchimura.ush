@@ -1,0 +1,22 @@
+#pragma once
+
+// Uchimura's GT curve, applied per channel in linear Rec.709.
+// X = peak, Y = slope, Z = linear start, W = linear length fraction.
+float4 GTLinear;
+float2 GTToe; // curvature, black offset
+
+float3 ApplyUchimura(float3 x)
+{
+	float peak = GTLinear.x;
+	float slope = GTLinear.y;
+	float start = GTLinear.z;
+	float shoulderY = lerp(start, peak, GTLinear.w);
+	float shoulderX = start + (shoulderY - start) / slope;
+	float headroom = max(peak - shoulderY, 1e-6);
+
+	float3 toe = start * pow(saturate(x / start), GTToe.x) + GTToe.y;
+	float3 mid = start + slope * (x - start);
+	float3 shoulder = peak - headroom * exp(-slope * max(x - shoulderX, 0.0) / headroom);
+	float3 base = lerp(toe, mid, smoothstep(0.0, start, x));
+	return clamp(lerp(base, shoulder, step(shoulderX, x)), 0.0, peak);
+}

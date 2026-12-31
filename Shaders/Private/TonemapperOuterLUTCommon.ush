@@ -2,12 +2,20 @@
 
 #pragma once
 
-/*
- * UE5.9 compatibility layer for TonemapperFramework providers.
- * Source semantic: Engine/Private/PostProcessCombineLUTs.usf
- * This file intentionally reproduces only the minimal SDR Outer LUT math shared
- * by providers. It is not a copy of the stock shader.
- */
+// UE 5.9 outer LUT. Only the selected transform is compiled into this pass.
+#if TS_MODE == TS_AGX
+	#include "TonemapperAgX.ush"
+#elif TS_MODE == TS_GT
+	#include "TonemapperUchimura.ush"
+#elif TS_MODE == TS_NEUTRAL
+	#include "TonemapperPBRNeutral.ush"
+#elif TS_MODE == TS_OPENDRT
+	#include "TonemapperOpenDRT.ush"
+#elif TS_MODE == TS_LPM
+	#include "TonemapperLPM.ush"
+#else
+	#error Unexpected custom tonemapper
+#endif
 
 Texture2D Textures_1;
 SamplerState Samplers_1;
@@ -24,7 +32,6 @@ half3 ColorScale;
 half4 OverlayColor;
 
 uint bIsTemperatureWhiteBalance;
-float LUTInvMax;
 float WhiteTemp;
 float WhiteTint;
 
@@ -62,7 +69,6 @@ static const float Epsilon = 1e-8;
 static const float Bt1886Gamma = 2.4;
 
 #define TONEMAPPING_SDR_INVEOTF_SRGB 0
-#define TONEMAPPING_SDR_INVEOTF_BT1886 1
 
 uint OutputDevice;
 uint OutputGamut;
@@ -71,26 +77,6 @@ uint LUTShaper;
 uint TonemappingSDRInvEOTF;
 
 float ExpandGamut;
-
-float3 ApplyTonemapperAlgorithm(float3 ColorAP1);
-
-/*
- * AP1 -> linear Rec.709 / linear sRGB bridge.
- * The Minimal AgX transform is defined on Rec.709/sRGB primaries, while the
- * framework contract passes scene-referred AP1 into the provider algorithm.
- * These helpers use UE's existing D60/D65-adapted matrices and mul orientation.
- */
-float3 TonemapperAP1ToLinearRec709(float3 ColorAP1)
-{
-	const float3x3 AP1_2_LinearRec709 = mul(XYZ_2_sRGB_MAT, mul(D60_2_D65_CAT, AP1_2_XYZ_MAT));
-	return mul(AP1_2_LinearRec709, ColorAP1);
-}
-
-float3 TonemapperLinearRec709ToAP1(float3 Color709)
-{
-	const float3x3 LinearRec709_2_AP1 = mul(XYZ_2_AP1_MAT, mul(D65_2_D60_CAT, sRGB_2_XYZ_MAT));
-	return mul(LinearRec709_2_AP1, Color709);
-}
 
 float3 ColorCorrect(
 	float3 WorkingColor,
@@ -141,10 +127,8 @@ float3 ColorCorrectAll(float3 WorkingColor)
 		+ CCColorHighlights * CCWeightHighlights;
 }
 
-float3 ApplyCommonColorGrading(float3 DisplayReferredColorAP1)
+float3 ApplyCommonColorGrading(float3 FilmColor)
 {
-	float3 FilmColor = max(0, mul((float3x3)WorkingColorSpace.FromAP1, DisplayReferredColorAP1));
-
 #if TONEMAPPER_LUT_BLEND_COUNT > 1
 	{
 		half3 GammaColor = LinearToSrgb(saturate(FilmColor));
@@ -152,9 +136,7 @@ float3 ApplyCommonColorGrading(float3 DisplayReferredColorAP1)
 
 		GammaColor = GET_SCALAR_ARRAY_ELEMENT(LUTWeights, 0) * GammaColor;
 
-	#if TONEMAPPER_LUT_BLEND_COUNT >= 2
 		GammaColor += GET_SCALAR_ARRAY_ELEMENT(LUTWeights, 1) * UnwrappedTexture3DSample(Textures_1, Samplers_1, UVW, 16, 1 / 16.0).rgb;
-	#endif
 
 	#if TONEMAPPER_LUT_BLEND_COUNT >= 3
 		GammaColor += GET_SCALAR_ARRAY_ELEMENT(LUTWeights, 2) * UnwrappedTexture3DSample(Textures_2, Samplers_2, UVW, 16, 1 / 16.0).rgb;
@@ -176,23 +158,46 @@ float3 ApplyCommonColorGrading(float3 DisplayReferredColorAP1)
 	return lerp(FilmColor * ColorScale, OverlayColor.rgb, OverlayColor.a);
 }
 
-float3 ApplyTonemapperToneCurve(float3 ColorAP1)
+float3 ApplyDisplayTransform(float3 ColorAP1)
 {
-	float3 FilmColorNoGamma = ApplyCommonColorGrading(ApplyTonemapperAlgorithm(ColorAP1));
-	float3 FilmColor = pow(max(0, FilmColorNoGamma), InverseGamma.y);
+#if TS_MODE == TS_LPM
+	// Preserve the wide gamut until the final signed conversion to scRGB.
+	bool scRGB = OutputDevice == TONEMAPPER_OUTPUT_ACES1000nitScRGB ||
+		OutputDevice == TONEMAPPER_OUTPUT_ACES2000nitScRGB;
+	uint targetGamut = scRGB ? TONEMAPPER_GAMUT_Rec2020_D65 : OutputGamut;
+	float3 mapped = ApplyCommonColorGrading(ApplyLPM(ColorAP1, targetGamut));
+	if (scRGB)
+	{
+		return mul(XYZtoRGBMatrix(OutputGamut), mul(Rec2020_2_XYZ_MAT, mapped));
+	}
+	return OutputDevice <= TONEMAPPER_OUTPUT_ExplicitGammaMapping ? pow(max(0.0, mapped), InverseGamma.y) : mapped;
+#else
+	#if TS_MODE == TS_OPENDRT
+		float3 display709 = ApplyOpenDRT(ColorAP1);
+	#else
+		float3 scene709 = max(0.0, mul(OutputGamutMappingMatrix(TONEMAPPER_GAMUT_sRGB_D65), ColorAP1));
+		#if TS_MODE == TS_AGX
+			float3 display709 = ApplyAgX(scene709);
+		#elif TS_MODE == TS_GT
+			float3 display709 = ApplyUchimura(scene709);
+		#elif TS_MODE == TS_NEUTRAL
+			float3 display709 = ApplyPBRNeutral(scene709);
+		#endif
+	#endif
 
-	const float3x3 AP1_2_Output = OutputGamutMappingMatrix(OutputGamut);
-	float3 OutputGamutColor = WorkingColorSpace.bIsSRGB && (OutputGamut == TONEMAPPER_GAMUT_sRGB_D65)
-		? FilmColor
-		: mul(AP1_2_Output, mul((float3x3)WorkingColorSpace.ToAP1, FilmColor));
-
-	return OutputGamutColor;
+	float3 displayAP1 = mul(OutputInverseGamutMappingMatrix(TONEMAPPER_GAMUT_sRGB_D65), display709);
+	float3 working = max(0.0, mul((float3x3)WorkingColorSpace.FromAP1, displayAP1));
+	float3 graded = pow(max(0.0, ApplyCommonColorGrading(working)), InverseGamma.y);
+	if (WorkingColorSpace.bIsSRGB && OutputGamut == TONEMAPPER_GAMUT_sRGB_D65)
+	{
+		return graded;
+	}
+	return max(0.0, mul(OutputGamutMappingMatrix(OutputGamut), mul((float3x3)WorkingColorSpace.ToAP1, graded)));
+#endif
 }
 
 float4 CombineTonemapperOuterLUT(float3 LUTEncodedColor)
 {
-	const float3x3 AP1_2_sRGB = mul(XYZ_2_sRGB_MAT, mul(D60_2_D65_CAT, AP1_2_XYZ_MAT));
-
 	float3 LinearColor;
 	BRANCH
 	if (LUTShaper)
@@ -214,6 +219,9 @@ float4 CombineTonemapperOuterLUT(float3 LUTEncodedColor)
 
 	float3 ColorAP1 = mul((float3x3)WorkingColorSpace.ToAP1, BalancedColor);
 
+#if TS_MODE != TS_NEUTRAL
+	// PBR Neutral assumes unexpanded Rec.709 inputs.
+	const float3x3 AP1_2_sRGB = OutputGamutMappingMatrix(TONEMAPPER_GAMUT_sRGB_D65);
 	float LumaAP1 = dot(ColorAP1, AP1_RGB2Y);
 	float3 ChromaAP1 = ColorAP1 / max(LumaAP1, 1e-6);
 
@@ -232,12 +240,13 @@ float4 CombineTonemapperOuterLUT(float3 LUTEncodedColor)
 
 	float3 ColorExpand = mul(ExpandMat, ColorAP1);
 	ColorAP1 = lerp(ColorAP1, ColorExpand, ExpandAmount);
+#endif
 
 	ColorAP1 = ColorCorrectAll(ColorAP1);
 
-	float3 OutputGamutColor = ApplyTonemapperToneCurve(ColorAP1);
+	float3 OutputGamutColor = ApplyDisplayTransform(ColorAP1);
 
-	half3 OutDeviceColor = 0;
+	float3 OutDeviceColor = 0;
 	BRANCH
 	if (OutputDevice == TONEMAPPER_OUTPUT_sRGB)
 	{
@@ -255,10 +264,20 @@ float4 CombineTonemapperOuterLUT(float3 LUTEncodedColor)
 	{
 		OutDeviceColor = LinearTo709Branchless(OutputGamutColor);
 	}
+#if TS_MODE == TS_LPM
+	else if (OutputDevice == TONEMAPPER_OUTPUT_ACES1000nitST2084 || OutputDevice == TONEMAPPER_OUTPUT_ACES2000nitST2084)
+	{
+		OutDeviceColor = LinearToST2084(saturate(OutputGamutColor) * OutputMaxLuminance);
+	}
+	else if (OutputDevice == TONEMAPPER_OUTPUT_ACES1000nitScRGB || OutputDevice == TONEMAPPER_OUTPUT_ACES2000nitScRGB)
+	{
+		OutDeviceColor = OutputGamutColor * (OutputMaxLuminance / UE_SCRGB_WHITE_NITS);
+	}
+#endif
 	else
 	{
 		OutDeviceColor = pow(OutputGamutColor, InverseGamma.z);
 	}
 
-	return float4(OutDeviceColor * LUTInvMax, 0);
+	return float4(OutDeviceColor, 0);
 }

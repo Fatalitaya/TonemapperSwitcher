@@ -1,9 +1,9 @@
 {
   "FileVersion": 3,
-  "Version": 1,
-  "VersionName": "0.1.0",
-  "FriendlyName": "TonemapperSwithcer",
-  "Description": "Pure plugin desktop SDR AgX tonemapper for Unreal Engine 5.9.0.",
+  "Version": 2,
+  "VersionName": "0.2.0",
+  "FriendlyName": "Tonemapper Switcher",
+  "Description": "Desktop tonemapping for UE 5.9. AgX, GT, PBR Neutral, OpenDRT, native ACES and FidelityFX LPM.",
   "Category": "Rendering",
   "EnabledByDefault": true,
   "CanContainContent": false,
@@ -12,6 +12,11 @@
       "Name": "TonemapperSwithcer",
       "Type": "Runtime",
       "LoadingPhase": "PostConfigInit"
+    },
+    {
+      "Name": "TonemapperSwitcherEditor",
+      "Type": "Editor",
+      "LoadingPhase": "Default"
     }
   ]
 }

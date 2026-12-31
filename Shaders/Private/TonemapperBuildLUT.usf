@@ -5,7 +5,6 @@
 #include "/Engine/Private/TonemapCommon.ush"
 
 #include "TonemapperOuterLUTCommon.ush"
-#include "TonemapperAgX.ush"
 
 float InvLUTSizeMinusOne;
 RWTexture3D<float4> RWOutputTexture;

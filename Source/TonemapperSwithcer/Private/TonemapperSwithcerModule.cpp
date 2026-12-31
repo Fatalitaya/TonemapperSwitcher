@@ -1,130 +1,184 @@
 #include "Modules/ModuleManager.h"
 #include "Interfaces/IPluginManager.h"
-#include "Misc/Paths.h"
 #include "Misc/CoreDelegates.h"
-#include "ShaderCore.h"
-#include "SceneViewExtension.h"
-#include "SceneRendering.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
 #include "PostProcess/PostProcessMaterialInputs.h"
+#include "RenderGraphUtils.h"
+#include "RenderingThread.h"
+#include "SceneRendering.h"
+#include "SceneViewExtension.h"
+#include "ShaderCore.h"
+#include "TonemapperSwithcerLUT.h"
 #include "TonemapperSwithcerPass.h"
 #include "TonemapperSwithcerPlatform.h"
-#include "RenderGraphUtils.h"
-#include "HAL/IConsoleManager.h"
 
-static TAutoConsoleVariable<int32> CVarTonemapperSwithcerMode(
-	TEXT("r.TonemapperSwithcer.Mode"), 0,
-	TEXT("0: native Unreal tonemapper. 1: Minimal AgX (desktop SDR)."), ECVF_RenderThreadSafe);
+DEFINE_LOG_CATEGORY_STATIC(LogTonemapperSwithcer, Log, All);
 
-// Native fixed-exposure calculation, without the histogram/adaptation-only parameters.
-float GetTonemapperSwithcerFixedExposure(const FSceneView& View)
+#if WITH_EDITOR
+FResolveTonemapperPreview UTonemapperSwitcherSettings::ResolvePreview;
+#endif
+
+// UE copies this data with the view family. Slate and project settings are only
+// accessed on the game thread, and the render thread sees one mode for the frame.
+struct FTSViewFamilyData final : public ISceneViewFamilyExtentionData
 {
-	const auto& Settings = View.FinalPostProcessSettings;
-	const bool bExtended = IConsoleManager::Get().FindConsoleVariable(TEXT("r.DefaultFeature.AutoExposure.ExtendDefaultLuminanceRange"))->GetInt() == 1;
-	const float Attenuation = IConsoleManager::Get().FindConsoleVariable(TEXT("r.EyeAdaptation.LensAttenuation"))->GetFloat();
-	const float LuminanceMax = bExtended ? 0.78f / FMath::Max(Attenuation, 0.01f) : 1.f;
-	if (View.Family->ExposureSettings.bFixed)
+	inline static const TCHAR* const GSubclassIdentifier = TEXT("FTSViewFamilyData");
+	virtual const TCHAR* GetSubclassIdentifier() const override { return GSubclassIdentifier; }
+	ETSTonemapMode Mode = ETSTonemapMode::Native;
+};
+
+static ETSTonemapMode GetViewMode(const FSceneView& View)
+{
+	const auto* Data = View.Family ? View.Family->GetExtentionData<FTSViewFamilyData>() : nullptr;
+	return Data ? Data->Mode : ETSTonemapMode::Native;
+}
+
+static bool IsSupportedView(const FSceneView& View)
+{
+	if (!View.Family || !View.Family->RenderTarget || View.GetFeatureLevel() < ERHIFeatureLevel::SM5 ||
+		!SupportsTonemapperSwithcer(View.GetShaderPlatform()))
 	{
-		return 1.f / FMath::Max(0.0001f / 0.18f, LuminanceMax * FMath::Exp2(View.Family->ExposureSettings.FixedEV100));
+		return false;
 	}
-	if (!View.Family->EngineShowFlags.EyeAdaptation)
-	{
-		return 1.f;
-	}
-	EAutoExposureMethod Method = Settings.AutoExposureMethod;
-	const int32 Override = IConsoleManager::Get().FindConsoleVariable(TEXT("r.EyeAdaptation.MethodOverride"))->GetInt();
-	if (Override >= 1 && Override <= 3)
-	{
-		Method = Override == 3 ? AEM_Manual : (Override == 2 ? AEM_Basic : AEM_Histogram);
-	}
-	float MinLuminance, MaxLuminance;
-	if (Method == AEM_Manual)
-	{
-		const float EV100 = Settings.AutoExposureApplyPhysicalCameraExposure
-			? FMath::Log2(FMath::Square(Settings.DepthOfFieldFstop) * Settings.CameraShutterSpeed * 100.f / FMath::Max(1.f, Settings.CameraISO)) : 0.f;
-		MinLuminance = MaxLuminance = LuminanceMax * FMath::Exp2(EV100);
-	}
-	else
-	{
-		MinLuminance = bExtended ? LuminanceMax * FMath::Exp2(Settings.AutoExposureMinBrightness) : Settings.AutoExposureMinBrightness;
-		MaxLuminance = bExtended ? LuminanceMax * FMath::Exp2(Settings.AutoExposureMaxBrightness) : Settings.AutoExposureMaxBrightness;
-	}
-	MinLuminance = FMath::Min(MinLuminance, MaxLuminance);
-	return 0.18f * FMath::Exp2(Settings.AutoExposureBias) / FMath::Max(0.0001f, (MinLuminance + MaxLuminance) * 0.09f);
+	const auto& Flags = View.Family->EngineShowFlags;
+	return Flags.Tonemapper && Flags.PostProcessing && Flags.Lighting && !View.Family->UseDebugViewPS()
+		&& !Flags.VisualizeBuffer && !Flags.RayTracingDebug && !Flags.VisualizeHDR;
 }
 
 class FTonemapperSwithcerViewExtension final : public FSceneViewExtensionBase
 {
 public:
-	FTonemapperSwithcerViewExtension(const FAutoRegister& AutoRegister) : FSceneViewExtensionBase(AutoRegister) {}
+	FTonemapperSwithcerViewExtension(const FAutoRegister& AutoRegister, const FString& PluginDir)
+		: FSceneViewExtensionBase(AutoRegister)
+		, OpenDRTPath(FPaths::Combine(PluginDir, TEXT("Resources/OpenDRT.bin")))
+	{}
+
+	virtual void BeginRenderViewFamily(FSceneViewFamily& Family) override
+	{
+		ETSTonemapMode Mode = GetDefault<UTonemapperSwitcherSettings>()->DefaultMode;
+#if WITH_EDITOR
+		auto& Resolve = UTonemapperSwitcherSettings::ResolvePreview;
+		if (Resolve.IsBound())
+		{
+			Mode = Resolve.Execute(Family.RenderTarget).Get(Mode);
+		}
+#endif
+		Family.GetOrCreateExtentionData<FTSViewFamilyData>()->Mode = Mode;
+
+		// Read once on the game thread. Other modes incur no disk or GPU allocation.
+		if (bLoadAttempted || Mode != ETSTonemapMode::OpenDRT)
+		{
+			return;
+		}
+		bLoadAttempted = true;
+		TArray<uint8> Bytes;
+		if (!FFileHelper::LoadFileToArray(Bytes, *OpenDRTPath) || Bytes.Num() != static_cast<int32>(TSOpenDRT::WordCount * sizeof(uint32)))
+		{
+			UE_LOG(LogTonemapperSwithcer, Warning, TEXT("Missing or invalid OpenDRT data at %s. Using native tonemapping."), *OpenDRTPath);
+			return;
+		}
+
+		ENQUEUE_RENDER_COMMAND(TSLoadOpenDRT)(
+			[Self = StaticCastSharedRef<FTonemapperSwithcerViewExtension>(AsShared()), Data = MoveTemp(Bytes)](FRHICommandListImmediate&) mutable
+			{
+				Self->OpenDRTBytes = MoveTemp(Data);
+			});
+	}
+
+	virtual void PreRenderView_RenderThread(FRDGBuilder& GraphBuilder, FSceneView& View) override
+	{
+		// Let the engine construct its own ACES inner LUT and retain local exposure,
+		// HDR display metadata, FFT bloom and VRS. Never mutate global engine CVars.
+		if (GetViewMode(View) == ETSTonemapMode::StandardACES && IsSupportedView(View))
+		{
+			View.FinalPostProcessSettings.TonemappingMethod = ETonemappingMethod::StandardACES;
+		}
+	}
 
 	virtual void SubscribeToPostProcessingPass(EPostProcessingPass Pass, const FSceneView& View,
 		FPostProcessingPassDelegateArray& Callbacks, bool bIsPassEnabled) override
 	{
-		if (Pass != EPostProcessingPass::ReplacingTonemapper || !bIsPassEnabled || CVarTonemapperSwithcerMode.GetValueOnRenderThread() != 1)
+		if (Pass != EPostProcessingPass::ReplacingTonemapper || !bIsPassEnabled)
 		{
 			return;
 		}
-		const auto& Flags = View.Family->EngineShowFlags;
+
+		const ETSTonemapMode Mode = GetViewMode(View);
+		if (!TonemapperSwitcher::UsesCustomLUT(Mode) || !IsSupportedView(View) || View.FinalPostProcessSettings.BloomMethod == BM_FFT)
+		{
+			return;
+		}
+
+		if (Mode == ETSTonemapMode::OpenDRT && OpenDRTBytes.IsEmpty() && !OpenDRTBuffer)
+		{
+			return;
+		}
+
 		const auto Device = GetTonemapperOutputDeviceParameters(*View.Family);
-		// Unsupported outputs retain the engine's complete native pipeline.
-		if (View.GetFeatureLevel() < ERHIFeatureLevel::SM5 || !SupportsTonemapperSwithcer(View.GetShaderPlatform())
-			|| Device.OutputDevice > static_cast<uint32>(EDisplayOutputFormat::SDR_ExplicitGammaMapping)
-			|| !Flags.Tonemapper || !Flags.PostProcessing || !Flags.Lighting || View.Family->UseDebugViewPS()
-			|| Flags.VisualizeBuffer || Flags.RayTracingDebug || Flags.VisualizeHDR
-			|| View.FinalPostProcessSettings.BloomMethod == BM_FFT)
+		if (!TonemapperSwitcher::SupportsOutput(Mode, static_cast<EDisplayOutputFormat>(Device.OutputDevice),
+			static_cast<EDisplayColorGamut>(Device.OutputGamut)))
 		{
 			return;
 		}
-		Callbacks.Add(FPostProcessingPassDelegate::CreateRaw(this, &FTonemapperSwithcerViewExtension::Render));
+
+		Callbacks.Add(FPostProcessingPassDelegate::CreateRaw(this, &FTonemapperSwithcerViewExtension::Render, Mode, Device));
 	}
 
-	FScreenPassTexture Render(FRDGBuilder& GraphBuilder, const FSceneView& View, const FPostProcessMaterialInputs& Inputs)
+private:
+	FScreenPassTexture Render(FRDGBuilder& GraphBuilder, const FSceneView& View, const FPostProcessMaterialInputs& Inputs,
+		ETSTonemapMode Mode, FTonemapperOutputDeviceParameters Device)
 	{
-		FTSInputs Pass;
-		Pass.OverrideOutput = Inputs.OverrideOutput;
-		Pass.SceneColor = Inputs.GetInput(EPostProcessMaterialInput::SceneColor);
-		const auto Bloom = Inputs.GetInput(EPostProcessMaterialInput::CombinedBloom);
-		if (Bloom.IsValid())
+		FRDGBufferRef Table = nullptr;
+		if (Mode == ETSTonemapMode::OpenDRT)
 		{
-			Pass.Bloom = FScreenPassTexture::CopyFromSlice(GraphBuilder, Bloom);
+			if (!OpenDRTBuffer)
+			{
+				Table = CreateStructuredBuffer(GraphBuilder, TEXT("TonemapperSwithcer.OpenDRT"), sizeof(uint32),
+					TSOpenDRT::WordCount, OpenDRTBytes.GetData(), OpenDRTBytes.Num());
+				OpenDRTBuffer = GraphBuilder.ConvertToExternalBuffer(Table);
+				OpenDRTBytes.Empty();
+			}
+			else
+			{
+				Table = GraphBuilder.RegisterExternalBuffer(OpenDRTBuffer);
+			}
 		}
-		if (View.HasValidEyeAdaptationBuffer())
-		{
-			Pass.EyeAdaptationBuffer = GraphBuilder.RegisterExternalBuffer(View.GetEyeAdaptationBuffer());
-		}
-		// Local-exposure intermediates are not exposed by ReplacingTonemapper.
-		FEyeAdaptationParameters EyeAdaptation{};
-		Pass.EyeAdaptationParameters = &EyeAdaptation;
-		Pass.ColorGradingTexture = BuildTonemapperSwithcerLUT(GraphBuilder, View);
-		Pass.bWriteAlphaChannel = View.AntiAliasingMethod == AAM_FXAA || View.AntiAliasingMethod == AAM_SMAA
-			|| IConsoleManager::Get().FindConsoleVariable(TEXT("r.PostProcessing.PropagateAlpha"))->GetBool();
-		return AddTonemapperSwithcerPass(GraphBuilder, static_cast<const FViewInfo&>(View), Pass);
+
+		FRDGTextureRef LUT = BuildTonemapperSwithcerLUT(GraphBuilder, View, Mode, Device, Table);
+		return AddTonemapperSwithcerPass(GraphBuilder, static_cast<const FViewInfo&>(View), Inputs, Device, LUT);
 	}
+
+	const FString OpenDRTPath;
+	bool bLoadAttempted = false;
+	// Accessed only on the render thread after the upload command is enqueued.
+	TArray<uint8> OpenDRTBytes;
+	TRefCountPtr<FRDGPooledBuffer> OpenDRTBuffer;
 };
 
 class FTonemapperSwithcerModule final : public IModuleInterface
 {
 	TSharedPtr<FTonemapperSwithcerViewExtension, ESPMode::ThreadSafe> Extension;
 	FDelegateHandle PostEngineInitHandle;
+
 public:
 	virtual void StartupModule() override
 	{
-		CVarTonemapperSwithcerMode->Set(1, ECVF_SetByConstructor);
-
-		const auto Plugin = IPluginManager::Get().FindPlugin(TEXT("TonemapperSwithcer"));
-		AddShaderSourceDirectoryMapping(TEXT("/Plugin/TonemapperSwithcer"), FPaths::Combine(Plugin->GetBaseDir(), TEXT("Shaders")));
-		// Shader mapping must happen at PostConfigInit; view extensions need GEngine.
-		PostEngineInitHandle = FCoreDelegates::GetOnPostEngineInit().AddLambda([this]()
+		const FString PluginDir = IPluginManager::Get().FindPlugin(TEXT("TonemapperSwithcer"))->GetBaseDir();
+		AddShaderSourceDirectoryMapping(TEXT("/Plugin/TonemapperSwithcer"), FPaths::Combine(PluginDir, TEXT("Shaders")));
+		PostEngineInitHandle = FCoreDelegates::GetOnPostEngineInit().AddLambda([this, PluginDir]()
 		{
-			Extension = FSceneViewExtensions::NewExtension<FTonemapperSwithcerViewExtension>();
+			Extension = FSceneViewExtensions::NewExtension<FTonemapperSwithcerViewExtension>(PluginDir);
 		});
 	}
+
 	virtual void ShutdownModule() override
 	{
 		FCoreDelegates::GetOnPostEngineInit().Remove(PostEngineInitHandle);
 		Extension.Reset();
 		FlushRenderingCommands();
 	}
+
 	virtual bool SupportsDynamicReloading() override { return false; }
 };
 

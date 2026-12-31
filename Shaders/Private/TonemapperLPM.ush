@@ -1,0 +1,42 @@
+#pragma once
+
+// FP32 specialization of AMD FidelityFX LPM 1.20200225 (MIT, see NOTICE.md).
+// LpmSetup's two-point solve runs once per LUT dispatch. Shoulder contrast = 1.
+// x,y = tone scale and bias. z,w = contrast and saturation exponents.
+float4 LPMCurve;
+
+float3 ApplyLPM(float3 ap1, uint targetGamut)
+{
+	float3 scene = max(0.0, mul(OutputGamutMappingMatrix(TONEMAPPER_GAMUT_Rec2020_D65), ap1));
+	float peak = max(scene.r, max(scene.g, scene.b));
+	float3 ratio = pow(scene / max(peak, 1e-8), LPMCurve.w);
+
+	// Tone map the original luma independently of saturation.
+	float y = pow(dot(scene, Rec2020_2_XYZ_MAT[1]), LPMCurve.z);
+	float target = saturate(y / max(y * LPMCurve.x + LPMCurve.y, 1e-8));
+
+	// Rec.2020 to a narrower display. Re-normalize the ratios, then apply
+	// the reference soft gamut boundary before restoring the target luma.
+	if (targetGamut != TONEMAPPER_GAMUT_Rec2020_D65)
+	{
+		ratio = mul(XYZtoRGBMatrix(targetGamut), mul(Rec2020_2_XYZ_MAT, ratio));
+		ratio /= max(max(ratio.r, max(ratio.g, ratio.b)), 1e-8);
+		const float gap = 0.01;
+		const float rate = (1.0 - gap) / (gap * 0.69314718056);
+		float3 softLimit = saturate(gap * exp2(min(8.0, ratio * rate)));
+		ratio = min(max(gap, saturate(ratio * (1.0 - gap))), softLimit);
+	}
+
+	const float3 crossTalk = float3(1.0, 0.5, 1.0 / 32.0);
+	float3x3 targetToXYZ = RGBtoXYZMatrix(targetGamut);
+	float3 weights = targetToXYZ[1];
+	weights /= dot(weights, float3(1.0, 1.0, 1.0));
+	float3 result = saturate(ratio * saturate(target / max(dot(weights, ratio), 1e-8)));
+
+	// Recover luma lost when the leading channel clips, in two steps.
+	float3 capacity = (1.0 - result) * crossTalk;
+	float deficit = saturate(target - dot(result, weights));
+	result = saturate(result + capacity * (deficit / max(dot(capacity, weights), 1e-8)));
+	deficit = saturate(target - dot(result, weights));
+	return saturate(result + deficit / weights);
+}

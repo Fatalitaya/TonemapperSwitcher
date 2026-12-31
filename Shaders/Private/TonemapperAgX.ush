@@ -13,10 +13,6 @@
  * AgX to Troy Sobotka and the minimal implementation to Benjamin Wrensch.
  * The Full MIT permission notice is included in the plugin NOTICE.md.
  *
- * v1 scope:
- * - input is scene-referred AP1, bridged to linear Rec.709 by the common layer
- * - Base/Default look only; no Punchy/Golden look stage is applied
- * - no UE Filmic legacy controls are applied to this provider
  */
 
 static const float AgXMinimalMinEV = -12.47393;
@@ -61,27 +57,18 @@ float3 TonemapperAgXDefaultContrast(float3 x)
 		- 0.00232;
 }
 
-float3 ApplyTonemapperAlgorithm(float3 ColorAP1)
+float3 ApplyAgX(float3 LinearRec709)
 {
-	// The framework contract is scene-referred AP1. Minimal AgX operates on
-	// linear Rec.709/sRGB primaries, so bridge explicitly before and after.
-	float3 ColorLinearRec709 = TonemapperAP1ToLinearRec709(ColorAP1);
-	ColorLinearRec709 = max(ColorLinearRec709, 0.0);
-
-	float3 InsetColor = mul(AgXMinimalInsetMatrix, ColorLinearRec709);
+	float3 InsetColor = mul(AgXMinimalInsetMatrix, LinearRec709);
 	float3 LogColor = clamp(
 		log2(max(InsetColor, AgXMinimalLogEpsilon)),
 		AgXMinimalMinEV,
 		AgXMinimalMaxEV);
 	float3 Normalized = (LogColor - AgXMinimalMinEV) / (AgXMinimalMaxEV - AgXMinimalMinEV);
 
-	// Base/Default look only. Future look transforms are intentionally omitted.
 	float3 DisplaySignal = TonemapperAgXDefaultContrast(Normalized);
 	float3 OutsetColor = mul(AgXMinimalOutsetMatrix, DisplaySignal);
 
-	// AgX outputs an sRGB/display signal; undo that EOTF so the common UE layer
-	// receives display-linear Rec.709 and can continue with user LUT/output encoding.
-	float3 DisplayLinearRec709 = pow(max(OutsetColor, 0.0), 2.2);
-
-	return TonemapperLinearRec709ToAP1(DisplayLinearRec709);
+	// The outer LUT encodes the display signal once, after grading.
+	return pow(max(OutsetColor, 0.0), 2.2);
 }

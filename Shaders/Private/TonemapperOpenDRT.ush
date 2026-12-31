@@ -1,0 +1,60 @@
+#pragma once
+
+// MIT OpenDRT v1.0.0 OCIO mini-config v2, packed by Tools/PackOpenDRT.py.
+// The shaper precedes three 48^3 cubes. The cube values are Rec.1886 signals.
+StructuredBuffer<uint> OpenDRTData;
+uint OpenDRTPreset;
+
+float EncodeTLogE(float x)
+{
+	float u = saturate(log2(max(1.0, 17.0 + x * 1024.0)) / 20.0) * TS_SHAPER_INTERVALS;
+	uint i = min((uint)u, TS_SHAPER_INTERVALS - 1u);
+	return lerp(asfloat(OpenDRTData[i]), asfloat(OpenDRTData[i + 1u]), u - i);
+}
+
+float3 ReadOpenDRT(uint index)
+{
+	uint address = TS_SHAPER_INTERVALS + 1u + index * 2u;
+	uint rg = OpenDRTData[address];
+	return f16tof32(uint3(rg & 0xffffu, rg >> 16u, OpenDRTData[address + 1u] & 0xffffu));
+}
+
+void SortOpenDRTAxes(inout float a, inout float b, inout uint da, inout uint db)
+{
+	if (a < b)
+	{
+		float temp = a;
+		a = b;
+		b = temp;
+		uint stride = da;
+		da = db;
+		db = stride;
+	}
+}
+
+float3 ApplyOpenDRT(float3 ap1)
+{
+	// ACEScg -> FilmLight E-Gamut2, from the OCIO config's to_reference matrix.
+	const float3x3 ToEGamut2 = {
+		0.8685603224, 0.0216148124, 0.1098248652,
+		0.0453882935, 0.8124901562, 0.1421215503,
+		0.0818053320, 0.0605058247, 0.8576888432
+	};
+	float3 rgb = mul(ToEGamut2, ap1);
+	const uint edge = TS_CUBE_SIZE;
+	float3 position = float3(EncodeTLogE(rgb.r), EncodeTLogE(rgb.g), EncodeTLogE(rgb.b)) * (edge - 1u);
+	uint3 cell = min((uint3)position, edge - 2u);
+	uint origin = cell.x + edge * (cell.y + edge * (cell.z + edge * OpenDRTPreset));
+
+	// Tetrahedral interpolation in encoded space, red varying fastest.
+	float3 f = position - cell;
+	uint dr = 1u, dg = edge, db = edge * edge;
+	SortOpenDRTAxes(f.x, f.y, dr, dg);
+	SortOpenDRTAxes(f.y, f.z, dg, db);
+	SortOpenDRTAxes(f.x, f.y, dr, dg);
+	float3 signal = ReadOpenDRT(origin) * (1.0 - f.x)
+		+ ReadOpenDRT(origin + dr) * (f.x - f.y)
+		+ ReadOpenDRT(origin + dr + dg) * (f.y - f.z)
+		+ ReadOpenDRT(origin + dr + dg + db) * f.z;
+	return pow(max(signal, 0.0), 2.4);
+}
